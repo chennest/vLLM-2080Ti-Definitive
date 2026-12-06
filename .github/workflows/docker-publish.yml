@@ -1,0 +1,115 @@
+# Build and publish the SM75 (Turing) vLLM 0.3.x Docker image to GHCR.
+#
+# Upstream 0.3.x builds on top of the official vllm/vllm-openai release image
+# (pinned by digest in PROJECT_RELEASE.env), compiles only the SM75 extensions
+# (FlashQLA legacy GDN, vllm-gguf-plugin, _sm75_gate_up.so) and applies the
+# runtime patches -- no full vLLM C++/CUDA source build is needed.
+name: docker-publish
+
+on:
+  push:
+    tags: ['ghcr-*']
+  workflow_dispatch:
+    inputs:
+      push_image:
+        description: Push the built image to GHCR
+        type: boolean
+        default: false
+      tag_latest:
+        description: Also tag as :latest when pushing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  # ghcr rejects uppercase repository names. metadata-action lowercases the image
+  # tags for us, so the cache reference has to spell the lowercase form out.
+  CACHE_REF: ghcr.io/chennest/vllm-2080ti-definitive:buildcache-0.3.x
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Load PROJECT_RELEASE.env
+        id: release
+        run: |
+          set -euo pipefail
+          source PROJECT_RELEASE.env
+          {
+            echo "base_image=${DOCKER_BASE_IMAGE}"
+            echo "upstream_version=${DOCKER_VLLM_VERSION}"
+            echo "fork_release=${FORK_RELEASE}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release: ${PROJECT_NAME} v${FORK_RELEASE} (vLLM ${DOCKER_VLLM_VERSION})"
+          echo "Base image: ${DOCKER_BASE_IMAGE}"
+
+      - name: Prepare minimal build context
+        id: ctx
+        run: |
+          set -euo pipefail
+          ctx_dir="${RUNNER_TEMP}/docker-context"
+          rm -rf "$ctx_dir"
+          mkdir -p "$ctx_dir/docker" "$ctx_dir/tools"
+          cp -a docker/sm75 "$ctx_dir/docker/"
+          cp -a tools/flashqla_sm75_patches "$ctx_dir/tools/"
+          cp LICENSE "$ctx_dir/"
+          echo "path=$ctx_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ${{ env.REGISTRY }}
+        if: startsWith(github.ref, 'refs/tags/ghcr-') || inputs.push_image
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=match,pattern=^ghcr-(.+)$,group=1
+            type=raw,value=v${{ steps.release.outputs.fork_release }},enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/ghcr-') || inputs.tag_latest }}
+            type=sha,prefix=sha-
+
+      - name: Build (and push on tag or manual push)
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ steps.ctx.outputs.path }}
+          file: ${{ steps.ctx.outputs.path }}/docker/sm75/Dockerfile
+          platforms: linux/amd64
+          build-args: |
+            BASE_IMAGE=${{ steps.release.outputs.base_image }}
+            UPSTREAM_VERSION=${{ steps.release.outputs.upstream_version }}
+            FORK_RELEASE=${{ steps.release.outputs.fork_release }}
+            MAX_JOBS=2
+          push: ${{ startsWith(github.ref, 'refs/tags/ghcr-') || inputs.push_image }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=registry,ref=${{ env.CACHE_REF }}
+          cache-to: ${{ (startsWith(github.ref, 'refs/tags/ghcr-') || inputs.push_image) && format('type=registry,ref={0},mode=max', env.CACHE_REF) || '' }}
